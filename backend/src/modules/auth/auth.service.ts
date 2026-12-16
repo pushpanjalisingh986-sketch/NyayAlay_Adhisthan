@@ -109,112 +109,70 @@ export class AuthService {
   async refreshTokens(refreshToken: string) {
     try {
       const payload = await this.jwtService.verifyAsync(refreshToken, {
-        secret: this.configService.get<string>('jwt.refreshSecret') || 'fallback_secret',
+        secret: this.configService.getOrThrow<string>('jwt.refreshSecret'),
       });
 
       if (payload.isAnonymous) {
         return this.generateTokens(payload.sub, payload.role, true);
       }
 
-      const storedTokens = await this.prisma.refreshToken.findMany({
+      if (!payload.familyId) {
+        throw new UnauthorizedException('Refresh token family is missing');
+      }
+
+      // Include revoked records so a previously rotated token can be identified
+      // and its complete family revoked if it is presented again.
+      const familyTokens = await this.prisma.refreshToken.findMany({
         where: {
           userId: payload.sub,
-          isRevoked: false,
-          expiresAt: { gt: new Date() },
+          familyId: payload.familyId,
         },
       });
 
-      let validToken = null;
-      for (const token of storedTokens) {
-        const isMatch = await bcrypt.compare(refreshToken, token.tokenHash);
-        if (isMatch) {
-          validToken = token;
+      let matchedToken: (typeof familyTokens)[number] | null = null;
+      for (const token of familyTokens) {
+        if (await bcrypt.compare(refreshToken, token.tokenHash)) {
+          matchedToken = token;
           break;
         }
       }
 
-      if (!validToken) {
-        // Possible reuse attack → revoke entire family
-        if (storedTokens.length > 0) {
-          await this.prisma.refreshToken.updateMany({
-            where: { familyId: storedTokens[0].familyId },
-            data: { isRevoked: true },
-          });
-        }
-        throw new UnauthorizedException('Invalid refresh token');
+      if (!matchedToken || matchedToken.expiresAt <= new Date()) {
+        throw new UnauthorizedException('Invalid or expired refresh token');
       }
 
-      // Rotate: revoke old token
-      await this.prisma.refreshToken.update({
-        where: { id: validToken.id },
+      if (matchedToken.isRevoked) {
+        await this.prisma.refreshToken.updateMany({
+          where: { userId: payload.sub, familyId: payload.familyId },
+          data: { isRevoked: true },
+        });
+        throw new UnauthorizedException('Refresh token reuse detected');
+      }
+
+      // Conditional update makes rotation single-use under concurrent requests.
+      const rotation = await this.prisma.refreshToken.updateMany({
+        where: {
+          id: matchedToken.id,
+          isRevoked: false,
+          expiresAt: { gt: new Date() },
+        },
         data: { isRevoked: true },
       });
 
-      return this.generateTokens(payload.sub, payload.role, false);
+      if (rotation.count !== 1) {
+        await this.prisma.refreshToken.updateMany({
+          where: { userId: payload.sub, familyId: payload.familyId },
+          data: { isRevoked: true },
+        });
+        throw new UnauthorizedException('Refresh token reuse detected');
+      }
+
+      return this.generateTokens(payload.sub, payload.role, false, payload.familyId);
     } catch (error) {
+      if (error instanceof UnauthorizedException) {
+        throw error;
+      }
       throw new UnauthorizedException('Invalid or expired refresh token');
     }
-  }
-
-  async logout(refreshToken: string) {
-    try {
-      const payload = await this.jwtService.verifyAsync(refreshToken, {
-        secret: this.configService.get<string>('jwt.refreshSecret') || 'fallback_secret',
-      });
-
-      if (payload.isAnonymous) {
-        return { message: 'Logged out successfully' };
-      }
-
-      await this.prisma.refreshToken.updateMany({
-        where: { userId: payload.sub, isRevoked: false },
-        data: { isRevoked: true },
-      });
-
-      return { message: 'Logged out successfully' };
-    } catch (error) {
-      return { message: 'Logged out successfully' };
-    }
-  }
-
-  private async generateTokens(userId: string, role: Role, isAnonymous: boolean) {
-    const payload = { sub: userId, role, isAnonymous };
-
-    const accessSecret = this.configService.get<string>('jwt.accessSecret') || 'fallback_secret';
-    const refreshSecret = this.configService.get<string>('jwt.refreshSecret') || 'fallback_secret';
-    const accessExpiresIn = this.configService.get<string>('jwt.accessExpiresIn') || '15m';
-    const refreshExpiresIn = this.configService.get<string>('jwt.refreshExpiresIn') || '7d';
-
-    const accessToken = await this.jwtService.signAsync(payload, {
-      secret: accessSecret,
-      expiresIn: accessExpiresIn as any,
-    });
-
-    const refreshToken = await this.jwtService.signAsync(payload, {
-      secret: refreshSecret,
-      expiresIn: refreshExpiresIn as any,
-    });
-
-    // Store refresh token only for real users
-    if (!isAnonymous) {
-      const tokenHash = await bcrypt.hash(refreshToken, 10);
-      const familyId = randomUUID();
-
-      await this.prisma.refreshToken.create({
-        data: {
-          userId,
-          tokenHash,
-          familyId,
-          expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-        },
-      });
-    }
-
-    return {
-      accessToken,
-      refreshToken,
-      tokenType: 'Bearer',
-      expiresIn: accessExpiresIn,
-    };
   }
 }
