@@ -204,13 +204,18 @@ export class AuthService {
 
     if (!isAnonymous) {
       const tokenHash = await bcrypt.hash(refreshToken, 10);
+      const decoded = this.jwtService.decode(refreshToken) as { exp?: number } | null;
+      if (!decoded?.exp) {
+        throw new Error('Refresh token is missing its expiry claim');
+      }
+
       await this.prisma.refreshToken.create({
         data: {
           userId,
           tokenHash,
           familyId,
-          // Keep DB expiry aligned with the configured refresh-token lifetime.
-          expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+          // Use the signed JWT expiry so the DB record matches configured refreshExpiresIn.
+          expiresAt: new Date(decoded.exp * 1000),
         },
       });
     }
