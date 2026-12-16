@@ -1,14 +1,17 @@
 import { Controller, Post, Get, Body, Param, Query } from '@nestjs/common';
+import { Role } from '@prisma/client';
 import { KbService } from './kb.service';
 import { CreateArticleDto } from './dto/create-article.dto';
 import { SearchKbDto } from './dto/search-kb.dto';
 import { Public } from '../../common/decorators/public.decorator';
+import { Roles } from '../../common/decorators/roles.decorator';
 
 @Controller('kb')
 export class KbController {
   constructor(private readonly kbService: KbService) {}
 
-  @Public()
+  // Knowledge-base writes are privileged operations.
+  @Roles(Role.ADMIN)
   @Post('articles')
   createArticle(@Body() dto: CreateArticleDto) {
     return this.kbService.createArticle(dto);
@@ -26,7 +29,7 @@ export class KbController {
     return this.kbService.getArticle(id);
   }
 
-  @Public()
+  @Roles(Role.ADMIN)
   @Post('backfill-embeddings')
   backfillEmbeddings() {
     return this.kbService.backfillEmbeddings();
